@@ -237,3 +237,65 @@ def test_generate_draft_passes_tone_and_instruction(database, monkeypatch):
     assert draft["content"] == "Polite decline."
     assert captured[0][3] == "decline"
     assert captured[0][4] == "Mention I am traveling"
+
+
+def test_decode_body_respects_charset_and_sanitizes_scripts():
+    import base64
+
+    latin1_html = "<p>Caf\xe9</p><script>alert(1)</script><img src='x' onerror='alert(2)'>".encode("latin-1")
+    encoded = base64.urlsafe_b64encode(latin1_html).decode().rstrip("=")
+    payload = {
+        "mimeType": "text/html",
+        "headers": [{"name": "Content-Type", "value": 'text/html; charset="iso-8859-1"'}],
+        "body": {"data": encoded},
+    }
+    plain, html = main._decode_body(payload)
+    assert "Café" in plain
+    assert "Café" in html
+    assert "<script" not in html.lower()
+    assert "onerror" not in html.lower()
+
+
+def test_extract_and_download_attachments(database, monkeypatch):
+    import base64
+
+    payload = {
+        "mimeType": "multipart/mixed",
+        "parts": [
+            {"mimeType": "text/plain", "body": {"data": base64.urlsafe_b64encode(b"See attached.").decode().rstrip("=")}},
+            {"mimeType": "image/png", "filename": "logo.png", "headers": [{"name": "Content-ID", "value": "<logo>"}], "body": {"attachmentId": "att-inline", "size": 12}},
+            {"mimeType": "application/pdf", "filename": "invoice.pdf", "body": {"attachmentId": "att-pdf-1", "size": 15}},
+        ],
+    }
+    attachments = main._extract_attachments(payload)
+    assert attachments == [{"attachment_id": "att-pdf-1", "filename": "invoice.pdf", "mime_type": "application/pdf", "size": 15}]
+
+    with main.SessionLocal.begin() as db:
+        row = db.get(Email, 1)
+        row.attachments_json = main.json_module.dumps(attachments)
+
+    class AttCall:
+        def execute(self):
+            return {"data": base64.urlsafe_b64encode(b"%PDF-1.4-mock").decode().rstrip("=")}
+
+    class Attachments:
+        def get(self, **_kwargs):
+            return AttCall()
+
+    class Messages:
+        def attachments(self):
+            return Attachments()
+
+    class Users:
+        def messages(self):
+            return Messages()
+
+    class Gmail:
+        def users(self):
+            return Users()
+
+    monkeypatch.setattr(main, "_gmail_service", lambda _db: Gmail())
+    resp = main.download_attachment(1, "att-pdf-1")
+    assert resp.body == b"%PDF-1.4-mock"
+    assert resp.media_type == "application/pdf"
+    assert 'filename="invoice.pdf"' in resp.headers["content-disposition"]

@@ -22,6 +22,7 @@ class Email(Base):
     body: Mapped[str] = mapped_column(Text, default="")
     body_html: Mapped[str | None] = mapped_column(Text, nullable=True)
     body_html_checked: Mapped[bool] = mapped_column(Boolean, default=False)
+    attachments_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     classification: Mapped[str | None] = mapped_column(String, nullable=True)
     alertness: Mapped[str | None] = mapped_column(String, nullable=True)

@@ -2,7 +2,8 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 
 type Draft = { id: number; content: string; status: string; source: string; updated_at: string }
-type Email = { id: number; sender: string; sender_email: string; recipient: string; subject: string; body: string; body_html?: string | null; received_at: string; classification: string | null; alertness: string | null; classification_source: string | null; classification_status: string; draft: Draft | null }
+type Attachment = { attachment_id: string; filename: string; mime_type: string; size: number }
+type Email = { id: number; sender: string; sender_email: string; recipient: string; subject: string; body: string; body_html?: string | null; received_at: string; classification: string | null; alertness: string | null; classification_source: string | null; classification_status: string; attachments?: Attachment[]; draft: Draft | null }
 type Status = { gmail: { connected: boolean; configured: boolean; email_address: string | null }; classifier: { available: boolean; model: string; reason: string | null }; reply_model: { available: boolean; model: string; running: boolean; reason: string | null } }
 const emails = ref<Email[]>([])
 const selectedId = ref<number | null>(null)
@@ -15,6 +16,8 @@ const error = ref('')
 const draftText = ref('')
 const syncProgress = ref('')
 const remoteImagesAllowed = ref(new Set<number>())
+const viewMode = ref<'html' | 'plain'>('html')
+const frameHeight = ref(360)
 const selected = computed(() => emails.value.find(e => e.id === selectedId.value) ?? null)
 const hasDraft = computed(() => Boolean(selected.value?.draft))
 const activeFilter = ref('all')
@@ -130,6 +133,8 @@ async function sync() {
 }
 async function selectEmail(email: Email) {
   selectedId.value = email.id
+  viewMode.value = 'html'
+  frameHeight.value = 360
   draftText.value = email.draft?.content ?? ''
   notice.value = ''; error.value = ''
   try {
@@ -140,9 +145,36 @@ async function selectEmail(email: Email) {
   } catch (e) { if (selectedId.value === email.id) fail(e) }
 }
 function emailDocument(html: string, allowRemoteImages: boolean) {
-  const imageSources = allowRemoteImages ? 'data: https:' : 'data:'
+  const imageSources = allowRemoteImages ? 'data: https: http:' : 'data:'
   const policy = `default-src 'none'; img-src ${imageSources}; style-src 'unsafe-inline'; font-src data:; media-src data:;`
-  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html{color-scheme:light}body{font:14px/1.6 system-ui,sans-serif;color:#343a31;margin:14px;overflow-wrap:anywhere}img,video{max-width:100%;height:auto}table{max-width:100%}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style></head><body>${html}</body></html>`
+  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}"><base target="_blank" rel="noopener noreferrer"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html{color-scheme:light}body{font:14px/1.6 system-ui,sans-serif;color:#343a31;margin:16px;overflow-wrap:anywhere;overflow-x:auto}img,video{max-width:100%;height:auto}table{max-width:100% !important}pre{white-space:pre-wrap;overflow-wrap:anywhere}a{color:#4a6b2f}</style></head><body>${html}</body></html>`
+}
+function resizeEmailFrame(event: Event) {
+  const iframe = event.target as HTMLIFrameElement | null
+  try {
+    const doc = iframe?.contentDocument
+    if (!doc) return
+    const height = Math.max(doc.body?.scrollHeight || 0, doc.documentElement?.scrollHeight || 0)
+    if (height > 0) frameHeight.value = Math.min(Math.max(height + 16, 180), 2400)
+  } catch { /* cross-origin fallback keeps default height */ }
+}
+function linkifySegments(text: string): Array<{ text: string; href?: string }> {
+  const parts: Array<{ text: string; href?: string }> = []
+  const urlRegex = /https?:\/\/[^\s<>()]+/g
+  let last = 0
+  for (const match of text.matchAll(urlRegex)) {
+    const start = match.index ?? 0
+    if (start > last) parts.push({ text: text.slice(last, start) })
+    parts.push({ text: match[0], href: match[0] })
+    last = start + match[0].length
+  }
+  if (last < text.length) parts.push({ text: text.slice(last) })
+  return parts
+}
+function formatBytes(size: number): string {
+  if (!size || size < 1024) return `${size || 0} B`
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`
 }
 async function reclassify() {
   if (!selected.value) return
@@ -281,7 +313,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           <div v-if="loading" class="empty-list">Loading local inbox…</div><div v-else-if="!emails.length" class="empty-list"><div class="empty-art">✉</div><strong>Your inbox is ready.</strong><p>Connect Gmail in Settings, then sync to fetch messages to this device.</p><button class="text-button" @click="page = 'settings'">Open settings →</button></div><div v-else-if="!filteredEmails.length" class="empty-list"><strong>No messages match these filters.</strong><p>Choose another tag or alertness level to see more of your inbox.</p></div>
           <button v-for="email in filteredEmails" :key="email.id" class="mail-row" :class="{ selected: selectedId === email.id }" @click="selectEmail(email)"><div class="avatar">{{ (email.sender || '?').slice(0, 1).toUpperCase() }}</div><div class="mail-copy"><div class="mail-sender">{{ email.sender || email.sender_email || 'Unknown sender' }}<span>{{ date(email.received_at) }}</span></div><div class="mail-subject">{{ email.subject }}</div><div class="mail-preview">{{ email.body.slice(0, 78).replace(/\s+/g, ' ') || 'No plain text body' }}</div><div class="tag-row"><span v-if="email.classification" class="tag">{{ email.classification }}</span><span v-else class="tag muted">{{ email.classification_status === 'failed' ? 'Classification failed' : 'Unclassified' }}</span><span v-if="email.alertness" class="tag alertness" :class="email.alertness">{{ email.alertness }}</span></div></div></button>
         </aside>
-        <article v-if="selected" class="detail"><div class="detail-head"><span class="detail-kicker">MESSAGE</span><span class="detail-date">{{ new Date(selected.received_at).toLocaleString() }}</span></div><h1 class="subject">{{ selected.subject }}</h1><div class="sender-line"><div class="avatar large">{{ (selected.sender || '?').slice(0,1).toUpperCase() }}</div><div><strong>{{ selected.sender || selected.sender_email }}</strong><small>{{ selected.sender_email }}</small></div><div class="sender-tags"><span v-if="selected.classification" class="tag">{{ selected.classification }}</span><span v-if="selected.alertness" class="tag alertness" :class="selected.alertness">{{ selected.alertness }}</span></div></div><div v-if="selected.classification_source" class="model-note">Classified locally · {{ selected.classification_source }}</div><div v-if="selected.body_html" class="html-mail"><div class="remote-images-note"><span>Remote images are blocked until you choose to load them.</span><button v-if="!remoteImagesAllowed.has(selected.id)" class="text-button" @click="remoteImagesAllowed = new Set(remoteImagesAllowed).add(selected!.id)">Load remote images</button><button v-else class="text-button" @click="remoteImagesAllowed = new Set([...remoteImagesAllowed].filter(id => id !== selected!.id))">Block remote images</button></div><iframe class="email-frame" :srcdoc="emailDocument(selected.body_html, remoteImagesAllowed.has(selected.id))" sandbox="" referrerpolicy="no-referrer" title="Email content"></iframe></div><pre v-else class="message-body">{{ selected.body || '(No plain text content was found.)' }}</pre>
+        <article v-if="selected" class="detail"><div class="detail-head"><span class="detail-kicker">MESSAGE</span><span class="detail-date">{{ new Date(selected.received_at).toLocaleString() }}</span></div><h1 class="subject">{{ selected.subject }}</h1><div class="sender-line"><div class="avatar large">{{ (selected.sender || '?').slice(0,1).toUpperCase() }}</div><div><strong>{{ selected.sender || selected.sender_email }}</strong><small>{{ selected.sender_email }}</small></div><div class="sender-tags"><span v-if="selected.classification" class="tag">{{ selected.classification }}</span><span v-if="selected.alertness" class="tag alertness" :class="selected.alertness">{{ selected.alertness }}</span></div></div><div v-if="selected.classification_source" class="model-note">Classified locally · {{ selected.classification_source }}</div><div v-if="selected.body_html" class="html-mail"><div class="remote-images-note"><span>{{ viewMode === 'html' ? 'Remote images are blocked until you choose to load them.' : 'Showing plain-text fallback.' }}</span><div class="mail-view-actions"><button v-if="viewMode === 'html' && !remoteImagesAllowed.has(selected.id)" class="text-button" @click="remoteImagesAllowed = new Set(remoteImagesAllowed).add(selected!.id)">Load remote images</button><button v-else-if="viewMode === 'html'" class="text-button" @click="remoteImagesAllowed = new Set([...remoteImagesAllowed].filter(id => id !== selected!.id))">Block remote images</button><button class="text-button" @click="viewMode = viewMode === 'html' ? 'plain' : 'html'">{{ viewMode === 'html' ? 'Plain text' : 'Rich HTML' }}</button></div></div><iframe v-if="viewMode === 'html'" class="email-frame" :style="{ height: frameHeight + 'px' }" :srcdoc="emailDocument(selected.body_html, remoteImagesAllowed.has(selected.id))" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" title="Email content" @load="resizeEmailFrame"></iframe><pre v-else class="message-body plain-fallback"><template v-for="(seg, idx) in linkifySegments(selected.body || '(No plain text content was found.)')" :key="idx"><a v-if="seg.href" :href="seg.href" target="_blank" rel="noopener noreferrer">{{ seg.text }}</a><template v-else>{{ seg.text }}</template></template></pre></div><pre v-else class="message-body"><template v-for="(seg, idx) in linkifySegments(selected.body || '(No plain text content was found.)')" :key="idx"><a v-if="seg.href" :href="seg.href" target="_blank" rel="noopener noreferrer">{{ seg.text }}</a><template v-else>{{ seg.text }}</template></template></pre><div v-if="selected.attachments?.length" class="attachments-bar"><div class="attachments-title">Attachments ({{ selected.attachments.length }})</div><div class="attachments-list"><a v-for="att in selected.attachments" :key="att.attachment_id" class="attachment-chip" :href="`/api/emails/${selected.id}/attachments/${encodeURIComponent(att.attachment_id)}`" :download="att.filename"><span>📎 {{ att.filename }}</span><small>{{ formatBytes(att.size) }}</small></a></div></div>
           <div class="reply"><div class="reply-heading"><div><div class="eyebrow">YOUR REPLY</div><h2>Draft a response</h2></div><span v-if="selected.draft" class="draft-state">{{ selected.draft.status }} · {{ selected.draft.source }}</span></div><div class="draft-guidance"><div class="tone-chips"><button v-for="tone in ['concise', 'formal', 'friendly', 'decline']" :key="tone" class="tone-chip" :class="{ active: draftTone === tone }" @click="draftTone = tone">{{ tone }}</button></div><input v-model="draftInstruction" type="text" class="instruction-input" placeholder="Optional instruction for Qwen (e.g. ask to reschedule to Friday)…" aria-label="Optional reply instruction" /></div><div v-if="!hasDraft" class="generate-card"><div class="spark">✦</div><div><strong>Write a reply with local Qwen</strong><p>The message stays on this device during generation.</p></div><button class="button primary" :disabled="busy === 'generate' || !status?.reply_model.available" @click="generate">{{ busy === 'generate' ? 'Generating…' : 'Generate draft' }}</button></div><template v-else><textarea v-model="draftText" rows="7" aria-label="Editable reply draft" placeholder="Write your reply…"></textarea><div class="draft-tools"><span>Editable · saved on this device</span><button class="text-button" @click="copyDraft">Copy draft</button></div><div class="draft-actions"><button class="button" :disabled="busy === 'generate'" @click="generate">{{ busy === 'generate' ? 'Generating…' : '↻ Regenerate' }}</button><div class="action-right"><button class="button" :disabled="busy === 'save'" @click="save">Save</button><button class="button" :disabled="busy === 'discard'" @click="discard">Discard</button><button class="button approve" :disabled="busy === 'approve'" @click="approve">{{ busy === 'approve' ? 'Saving…' : 'Approve' }}</button><button class="button primary" :disabled="selected.draft?.status !== 'approved' || draftText !== selected.draft?.content || busy === 'send'" @click="send">{{ busy === 'send' ? 'Sending…' : 'Send…' }}</button></div></div><div class="send-note">Approval saves the draft. Any edits must be saved and approved again before sending.</div></template><button v-if="selected" class="text-button reclassify" :disabled="busy === 'classify' || !status?.classifier.available" @click="reclassify">{{ busy === 'classify' ? 'Classifying…' : '↻ Reclassify this message' }}</button></div>
         </article>
         <article v-else class="detail detail-empty"><div class="detail-empty-mark">↖</div><strong>Select a message to read</strong><p>Your local inbox is private to this device.</p></article>

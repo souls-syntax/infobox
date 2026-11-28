@@ -1,4 +1,5 @@
 import base64
+import codecs
 import json
 import secrets
 import json as json_module
@@ -12,7 +13,7 @@ from urllib.parse import unquote
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse, StreamingResponse
+from fastapi.responses import RedirectResponse, Response, StreamingResponse
 from google.auth.transport.requests import Request as GoogleRequest
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow
@@ -38,6 +39,8 @@ async def lifespan(_app):
                 connection.exec_driver_sql("ALTER TABLE emails ADD COLUMN body_html_checked BOOLEAN NOT NULL DEFAULT 0")
             if "alertness" not in columns:
                 connection.exec_driver_sql("ALTER TABLE emails ADD COLUMN alertness TEXT")
+            if "attachments_json" not in columns:
+                connection.exec_driver_sql("ALTER TABLE emails ADD COLUMN attachments_json TEXT")
     if "oauth_credentials" in inspect(engine).get_table_names() and "email_address" not in {column["name"] for column in inspect(engine).get_columns("oauth_credentials")}:
         with engine.begin() as connection:
             connection.exec_driver_sql("ALTER TABLE oauth_credentials ADD COLUMN email_address TEXT")
@@ -136,6 +139,58 @@ def _decode_attachment_data(data):
     return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
 
 
+def _part_charset(part):
+    """Extract a valid Python codec name from a MIME part's Content-Type header."""
+    headers = {header.get("name", "").lower(): header.get("value", "") for header in part.get("headers", [])}
+    content_type = headers.get("content-type", "")
+    match = re.search(r'charset\s*=\s*"?([A-Za-z0-9._-]+)"?', content_type, re.IGNORECASE)
+    if not match:
+        return "utf-8"
+    candidate = match.group(1).strip()
+    try:
+        codecs.lookup(candidate)
+        return candidate
+    except LookupError:
+        return "utf-8"
+
+
+def _sanitize_html(html: str) -> str:
+    """Strip script/iframe tags and inline event handlers as defense-in-depth."""
+    cleaned = re.sub(r"(?is)<(script|iframe|object|embed)\b[^>]*>.*?</\1>", "", html)
+    cleaned = re.sub(r"(?is)<(script|iframe|object|embed)\b[^>]*/>", "", cleaned)
+    cleaned = re.sub(r'(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)', "", cleaned)
+    return cleaned
+
+
+def _extract_attachments(payload):
+    """Collect downloadable non-inline attachment metadata from a Gmail payload."""
+    attachments = []
+    seen = set()
+
+    def visit(part):
+        mime = part.get("mimeType", "") or "application/octet-stream"
+        body = part.get("body", {})
+        attachment_id = body.get("attachmentId")
+        filename = (part.get("filename") or "").strip()
+        headers = {header.get("name", "").lower(): header.get("value", "") for header in part.get("headers", [])}
+        content_id = headers.get("content-id", "").strip("<>")
+        disposition = headers.get("content-disposition", "").lower()
+        is_inline_cid = bool(content_id and mime.startswith("image/") and "attachment" not in disposition)
+        if filename and attachment_id and not is_inline_cid and attachment_id not in seen:
+            seen.add(attachment_id)
+            attachments.append({
+                "attachment_id": attachment_id,
+                "filename": filename,
+                "mime_type": mime,
+                "size": int(body.get("size", 0) or 0),
+            })
+        for child in part.get("parts", []):
+            visit(child)
+
+    visit(payload)
+    return attachments
+
+
 def _decode_body(payload, attachment_fetcher=None):
     plain_chunks, html_chunks, image_parts = [], [], []
 
@@ -147,7 +202,7 @@ def _decode_body(payload, attachment_fetcher=None):
             if not data and body.get("attachmentId") and attachment_fetcher and body.get("size", 0) <= 500_000:
                 data = attachment_fetcher(body["attachmentId"])
             if data:
-                decoded = _decode_attachment_data(data).decode("utf-8", "replace")
+                decoded = _decode_attachment_data(data).decode(_part_charset(part), "replace")
                 (plain_chunks if mime == "text/plain" else html_chunks).append(decoded)
         elif mime.startswith("image/") and mime != "image/svg+xml":
             headers = {header.get("name", "").lower(): header.get("value", "") for header in part.get("headers", [])}
@@ -158,7 +213,7 @@ def _decode_body(payload, attachment_fetcher=None):
             visit(child)
 
     visit(payload)
-    html_body = "\n".join(html_chunks)[:300_000]
+    html_body = _sanitize_html("\n".join(html_chunks))[:1_000_000]
     html_parser = _EmailHTMLParser()
     if html_body:
         html_parser.feed(html_body)
@@ -201,12 +256,14 @@ def _message(message, attachment_fetcher=None):
     except (ValueError, TypeError, OSError):
         received = utcnow()
     body, body_html = _decode_body(payload, attachment_fetcher)
-    return {"gmail_id": message["id"], "thread_id": message.get("threadId", ""), "sender": sender or sender_email, "sender_email": sender_email, "recipient": headers.get("to", ""), "subject": headers.get("subject", "(no subject)"), "body": body, "body_html": body_html, "body_html_checked": True, "received_at": received}
+    attachments = _extract_attachments(payload)
+    return {"gmail_id": message["id"], "thread_id": message.get("threadId", ""), "sender": sender or sender_email, "sender_email": sender_email, "recipient": headers.get("to", ""), "subject": headers.get("subject", "(no subject)"), "body": body, "body_html": body_html, "body_html_checked": True, "attachments_json": json_module.dumps(attachments) if attachments else None, "received_at": received}
 
 
 def _email_out(row, include_html=False):
     draft = row.drafts[0] if row.drafts else None
-    output = {"id": row.id, "sender": row.sender, "sender_email": row.sender_email, "recipient": row.recipient, "subject": row.subject, "body": row.body, "received_at": row.received_at.isoformat(), "classification": row.classification, "alertness": row.alertness, "classification_source": row.classification_source, "classification_status": row.classification_status, "draft": _draft_out(draft) if draft else None}
+    attachments = json_module.loads(row.attachments_json) if row.attachments_json else []
+    output = {"id": row.id, "sender": row.sender, "sender_email": row.sender_email, "recipient": row.recipient, "subject": row.subject, "body": row.body, "received_at": row.received_at.isoformat(), "classification": row.classification, "alertness": row.alertness, "classification_source": row.classification_source, "classification_status": row.classification_status, "attachments": attachments, "draft": _draft_out(draft) if draft else None}
     if include_html:
         output["body_html"] = row.body_html
     return output
@@ -319,6 +376,7 @@ def get_email(email_id: int):
                 if row and not row.body_html_checked:
                     row.body_html = refreshed["body_html"]
                     row.body_html_checked = True
+                    row.attachments_json = refreshed["attachments_json"]
                     if not row.body:
                         row.body = refreshed["body"]
         except Exception:
@@ -329,6 +387,30 @@ def get_email(email_id: int):
         if not row:
             raise HTTPException(404, "Email not found in local data.")
         return _email_out(row, include_html=True)
+
+
+@app.get("/api/emails/{email_id}/attachments/{attachment_id}")
+def download_attachment(email_id: int, attachment_id: str):
+    """Fetch and stream a message attachment from Gmail."""
+    with SessionLocal() as db:
+        row = db.get(Email, email_id)
+        if not row:
+            raise HTTPException(404, "Email not found in local data.")
+        attachments = json_module.loads(row.attachments_json) if row.attachments_json else []
+        meta = next((item for item in attachments if item["attachment_id"] == attachment_id), None)
+        if not meta:
+            raise HTTPException(404, "Attachment not found on this message.")
+        gmail_id = row.gmail_id
+        service = _gmail_service(db)
+    try:
+        payload = service.users().messages().attachments().get(userId="me", messageId=gmail_id, id=attachment_id).execute()
+        binary = _decode_attachment_data(payload.get("data", ""))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(502, "Could not download attachment from Gmail.") from exc
+    safe_name = re.sub(r'[^A-Za-z0-9._ -]+', "_", meta["filename"]).strip() or "attachment"
+    return Response(content=binary, media_type=meta.get("mime_type") or "application/octet-stream", headers={"Content-Disposition": f'attachment; filename="{safe_name}"'})
 
 
 def _sync_events():
