@@ -12,3 +12,14 @@
 .tag.alertness.important{color:#8c5a00;background:#fbf1d6}
 .tag.alertness.normal{color:#556347;background:#edf2e3}
 .tag.alertness.low{color:#777c72;background:#eff0ec}
+.list-search{width:100%;border:1px solid #dfe3d9;border-radius:7px;padding:7px 10px;font:12px system-ui;color:#343a31;background:#fff;outline:none}
+.list-search:focus,.instruction-input:focus{border-color:#a1b284;box-shadow:0 0 0 3px #dce5cb55}
+.alert-summary{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
+.summary-chip{border:0;border-radius:4px;padding:3px 7px;font:700 9px system-ui;letter-spacing:.4px;text-transform:uppercase;cursor:pointer}
+.summary-chip.critical{color:#9e2a2b;background:#fce8e8}
+.summary-chip.important{color:#8c5a00;background:#fbf1d6}
+.draft-guidance{display:flex;flex-direction:column;gap:8px;margin-bottom:12px}
+.tone-chips{display:flex;gap:6px;flex-wrap:wrap}
+.tone-chip{border:1px solid #dfe3d9;background:#fafbf7;color:#52574f;border-radius:6px;padding:5px 10px;font:600 11px system-ui;text-transform:capitalize;cursor:pointer}
+.tone-chip.active{background:#edf2e3;border-color:#9bb07b;color:#4a5a32}
+.instruction-input{width:100%;border:1px solid #dfe3d9;border-radius:8px;padding:8px 11px;font:12px system-ui;color:#343a31;outline:none}

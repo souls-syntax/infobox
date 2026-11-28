@@ -173,11 +173,22 @@ class LocalReplyModel:
                 self._server_log.close()
                 self._server_log = None
 
-    def generate(self, subject: str, sender: str, body: str):
+    TONE_PROMPTS = {
+        "concise": "Write a concise, helpful email reply. Return only the reply body, without a subject or explanation.",
+        "formal": "Write a polite, formal, professional email reply. Return only the reply body, without a subject or explanation.",
+        "friendly": "Write a warm, friendly, conversational email reply. Return only the reply body, without a subject or explanation.",
+        "decline": "Write a polite, respectful email reply declining the request or offer. Return only the reply body, without a subject or explanation.",
+    }
+
+    def generate(self, subject: str, sender: str, body: str, tone: str = "concise", instruction: str = ""):
+        system_prompt = self.TONE_PROMPTS.get(tone, self.TONE_PROMPTS["concise"])
+        user_prompt = f"From: {sender}\nSubject: {subject}\nEmail:\n{body[:5000]}"
+        if instruction.strip():
+            user_prompt += f"\n\nAdditional instruction: {instruction.strip()[:500]}"
         with self._lock:
             self._start()
             try:
-                response = httpx.post(settings.llama_server_url.rstrip("/") + "/v1/chat/completions", json={"messages": [{"role": "system", "content": "Write a concise, helpful email reply. Return only the reply body, without a subject or explanation."}, {"role": "user", "content": f"From: {sender}\nSubject: {subject}\nEmail:\n{body[:5000]}"}], "max_tokens": settings.llama_max_tokens, "temperature": 0.4}, timeout=180)
+                response = httpx.post(settings.llama_server_url.rstrip("/") + "/v1/chat/completions", json={"messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}], "max_tokens": settings.llama_max_tokens, "temperature": 0.4}, timeout=180)
                 response.raise_for_status()
                 choice = response.json()["choices"][0]
                 message = choice.get("message", {})

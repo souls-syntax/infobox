@@ -191,3 +191,49 @@ def test_sync_requests_only_the_50_newest_inbox_messages(database, monkeypatch):
     assert len(events) == 2
     assert '"total": 0' in events[0]
     assert '"type": "complete"' in events[1]
+
+
+def test_sync_events_yields_sse_error_on_http_exception(database, monkeypatch):
+    def fail_auth(_db):
+        raise HTTPException(502, "Gmail authorization could not be refreshed. Reconnect Gmail in Settings.")
+
+    monkeypatch.setattr(main, "_gmail_service", fail_auth)
+    events = list(main._sync_events())
+    assert len(events) == 1
+    assert '"type": "error"' in events[0]
+    assert "Reconnect Gmail in Settings." in events[0]
+
+
+def test_reclassify_all_only_missing_skips_rated_emails(database, monkeypatch):
+    with main.SessionLocal.begin() as db:
+        row = db.get(Email, 1)
+        row.classification = "personal"
+        row.alertness = "normal"
+        row.classification_status = "classified"
+        db.add(Email(gmail_id="synthetic-2", sender="Bank", sender_email="alerts@bank.test", recipient="me@example.test", subject="Security alert", body="New sign-in detected.", received_at=datetime.now(timezone.utc)))
+
+    called = []
+
+    def fake_classify(subject, _body):
+        called.append(subject)
+        return ("finance", "critical", "local:test-classifier")
+
+    monkeypatch.setattr(main.classifier, "classify", fake_classify)
+    result = main.reclassify_all(only_missing=True)
+    assert result == {"total": 1, "reclassified": 1, "failed": 0, "errors": []}
+    assert called == ["Security alert"]
+    assert main.get_email(2)["alertness"] == "critical"
+
+
+def test_generate_draft_passes_tone_and_instruction(database, monkeypatch):
+    captured = []
+
+    def fake_generate(subject, sender, body, tone="concise", instruction=""):
+        captured.append((subject, sender, body, tone, instruction))
+        return ("Polite decline.", "local-qwen:synthetic")
+
+    monkeypatch.setattr(main.reply_model, "generate", fake_generate)
+    draft = main.generate_draft(1, main.DraftGenerateInput(tone="decline", instruction="Mention I am traveling"))
+    assert draft["content"] == "Polite decline."
+    assert captured[0][3] == "decline"
+    assert captured[0][4] == "Mention I am traveling"

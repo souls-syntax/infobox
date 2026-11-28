@@ -343,9 +343,10 @@ def _sync_events():
         refs = page.get("messages", [])
         with SessionLocal() as db:
             existing = set(db.scalars(select(Email.gmail_id).where(Email.gmail_id.in_([r["id"] for r in refs]))).all()) if refs else set()
-    except HTTPException:
-        raise
-    except Exception as exc:
+    except HTTPException as exc:
+        yield event({"type": "error", "message": exc.detail if isinstance(exc.detail, str) else "Gmail authorization error."})
+        return
+    except Exception:
         yield event({"type": "error", "message": "Gmail inbox fetch failed. Check your connection and Gmail authorization."})
         return
     new_refs = [ref for ref in refs if ref["id"] not in existing]
@@ -391,17 +392,60 @@ def sync():
     return StreamingResponse(_sync_events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-@app.post("/api/emails/reclassify-all")
-def reclassify_all():
-    """Reclassify all locally cached emails with topic and alertness."""
+def _reclassify_events(only_missing: bool = False):
+    """Yield SSE progress while reclassifying cached emails with topic and alertness."""
+    def event(payload):
+        return f"data: {json_module.dumps(payload)}\n\n"
+
     with SessionLocal() as db:
-        rows = db.execute(select(Email.id, Email.subject, Email.body).order_by(Email.received_at.desc())).all()
+        query = select(Email.id, Email.subject, Email.body, Email.classification, Email.alertness).order_by(Email.received_at.desc())
+        rows = db.execute(query).all()
+    if only_missing:
+        rows = [row for row in rows if not row[3] or not row[4]]
+    yield event({"type": "start", "total": len(rows)})
+    reclassified = 0
+    failed = 0
+    errors = []
+    for index, (email_id, subject, body, _cls, _alert) in enumerate(rows, 1):
+        yield event({"type": "progress", "processed": index - 1, "total": len(rows), "message": f"Classifying: {subject}"})
+        try:
+            label, alertness, source = classifier.classify(subject, body)
+        except Exception as exc:
+            if reclassified == 0 and failed == 0:
+                yield event({"type": "error", "message": str(exc)})
+                return
+            failed += 1
+            errors.append(f"Classification failed for {subject}: {exc}")
+            yield event({"type": "item_error", "processed": index, "total": len(rows), "message": errors[-1]})
+            continue
+        with SessionLocal.begin() as db:
+            row = db.get(Email, email_id)
+            if row:
+                row.classification = label
+                row.alertness = alertness
+                row.classification_source = source
+                row.classification_status = "classified"
+                reclassified += 1
+                item = _email_out(row)
+                yield event({"type": "email", "processed": index, "total": len(rows), "email": item, "message": f"{label} · {alertness}"})
+    yield event({"type": "complete", "total": len(rows), "reclassified": reclassified, "failed": failed, "errors": errors})
+
+
+@app.post("/api/emails/reclassify-all")
+def reclassify_all(only_missing: bool = False, stream: bool = False):
+    """Reclassify cached emails with topic and alertness (optionally streamed via SSE)."""
+    if stream:
+        return StreamingResponse(_reclassify_events(only_missing=only_missing), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    with SessionLocal() as db:
+        rows = db.execute(select(Email.id, Email.subject, Email.body, Email.classification, Email.alertness).order_by(Email.received_at.desc())).all()
+    if only_missing:
+        rows = [row for row in rows if not row[3] or not row[4]]
     if not rows:
         return {"total": 0, "reclassified": 0, "failed": 0, "errors": []}
     reclassified = 0
     failed = 0
     errors = []
-    for email_id, subject, body in rows:
+    for email_id, subject, body, _cls, _alert in rows:
         try:
             label, alertness, source = classifier.classify(subject, body)
         except Exception as exc:
@@ -445,15 +489,22 @@ def reclassify(email_id: int):
     return {"classification": label, "alertness": alertness, "source": source, "status": "classified"}
 
 
+class DraftGenerateInput(BaseModel):
+    tone: str = "concise"
+    instruction: str = ""
+
+
 @app.post("/api/emails/{email_id}/draft/generate")
-def generate_draft(email_id: int):
+def generate_draft(email_id: int, payload: DraftGenerateInput | None = None):
     with SessionLocal() as db:
         row = db.get(Email, email_id)
         if not row:
             raise HTTPException(404, "Email not found in local data.")
         subject, sender, body, recipient = row.subject, row.sender, row.body, row.sender_email
+    tone = payload.tone if payload else "concise"
+    instruction = payload.instruction if payload else ""
     try:
-        content, source = reply_model.generate(subject, sender, body)
+        content, source = reply_model.generate(subject, sender, body, tone, instruction)
     except Exception as exc:
         raise HTTPException(503, str(exc)) from exc
     try:
