@@ -7,7 +7,7 @@ from sqlalchemy.orm import sessionmaker
 
 from backend import main
 from backend.db import Base
-from backend.models import Email
+from backend.models import Email, OAuthCredential
 
 
 @pytest.fixture
@@ -24,9 +24,21 @@ def database(tmp_path, monkeypatch):
 
 
 def test_reclassify_uses_classifier_component(database, monkeypatch):
-    monkeypatch.setattr(main.classifier, "classify", lambda _subject, _body: ("personal", "local:test-classifier"))
-    assert main.reclassify(1) == {"classification": "personal", "source": "local:test-classifier", "status": "classified"}
-    assert main.get_email(1)["classification_source"] == "local:test-classifier"
+    monkeypatch.setattr(main.classifier, "classify", lambda _subject, _body: ("personal", "important", "local:test-classifier"))
+    assert main.reclassify(1) == {"classification": "personal", "alertness": "important", "source": "local:test-classifier", "status": "classified"}
+    email = main.get_email(1)
+    assert email["classification"] == "personal"
+    assert email["alertness"] == "important"
+    assert email["classification_source"] == "local:test-classifier"
+
+
+def test_reclassify_all_updates_cached_emails(database, monkeypatch):
+    monkeypatch.setattr(main.classifier, "classify", lambda _subject, _body: ("work", "critical", "local:test-classifier"))
+    assert main.reclassify_all() == {"total": 1, "reclassified": 1, "failed": 0, "errors": []}
+    email = main.get_email(1)
+    assert email["classification"] == "work"
+    assert email["alertness"] == "critical"
+    assert email["classification_status"] == "classified"
 
 
 def test_generated_draft_persists_and_reload_does_not_send(database, monkeypatch):
@@ -103,7 +115,20 @@ def test_oauth_callback_restores_pkce_verifier(database, monkeypatch):
         captured.append((actual_state, actual_verifier))
         return Flow()
 
+    class ProfileCall:
+        def execute(self):
+            return {"emailAddress": "alex@example.test"}
+
+    class Users:
+        def getProfile(self, **_kwargs):
+            return ProfileCall()
+
+    class Gmail:
+        def users(self):
+            return Users()
+
     monkeypatch.setattr(main, "_oauth_flow", create_flow)
+    monkeypatch.setattr(main, "build", lambda *_args, **_kwargs: Gmail())
     with main.oauth_lock:
         main.oauth_states[state] = verifier
 
@@ -111,6 +136,17 @@ def test_oauth_callback_restores_pkce_verifier(database, monkeypatch):
     assert response.status_code == 307
     assert captured == [(state, verifier)]
     assert state not in main.oauth_states
+    with main.SessionLocal() as db:
+        assert db.get(OAuthCredential, 1).email_address == "alex@example.test"
+
+
+def test_gmail_logout_removes_connection_but_keeps_local_mail(database):
+    with main.SessionLocal.begin() as db:
+        db.add(OAuthCredential(id=1, token_json='{"token":"synthetic"}', email_address="alex@example.test"))
+    assert main.disconnect_gmail() == {"disconnected": True, "local_email_data_preserved": True}
+    with main.SessionLocal() as db:
+        assert db.get(OAuthCredential, 1) is None
+        assert db.get(Email, 1) is not None
 
 
 def test_email_detail_includes_rich_body_without_sending_html_in_inbox_list(database):

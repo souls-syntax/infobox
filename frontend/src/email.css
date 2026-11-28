@@ -26,3 +26,9 @@
   border: 0;
   background: #fff;
 }
+
+.list-filter {
+  border: 0;
+  cursor: pointer;
+  max-width: 112px;
+}

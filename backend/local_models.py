@@ -14,7 +14,14 @@ from .config import settings
 os.environ.setdefault("HF_HUB_OFFLINE", settings.hf_hub_offline)
 os.environ.setdefault("TRANSFORMERS_OFFLINE", settings.hf_hub_offline)
 
-LABELS = ["work", "personal", "finance", "shopping", "travel", "newsletter", "promotion", "important", "other"]
+LABELS = ["work", "personal", "finance", "shopping", "travel", "newsletter", "promotion", "other"]
+ALERTNESS_LEVELS = [
+    ("critical", "urgent critical alert, security warning, deadline, or emergency requiring immediate action"),
+    ("important", "important personal, work, or financial message needing timely attention"),
+    ("normal", "routine everyday correspondence or standard update"),
+    ("low", "low priority promotional offer, marketing, or automated digest"),
+]
+_ALERTNESS_BY_DESC = {desc: level for level, desc in ALERTNESS_LEVELS}
 
 
 class LocalClassifier:
@@ -70,8 +77,11 @@ class LocalClassifier:
                     self._pipeline = pipeline("zero-shot-classification", model=status["resolved_path"], tokenizer=self._tokenizer, device=-1)
                 except Exception as exc:
                     raise RuntimeError(f"Could not load local classifier: {exc}") from exc
-            result = self._pipeline(f"Subject: {subject}\n\n{body[:4000]}", candidate_labels=LABELS, multi_label=False)
-        return result["labels"][0], "local:" + Path(status["resolved_path"]).name
+            text = f"Subject: {subject}\n\n{body[:4000]}"
+            topic_result = self._pipeline(text, candidate_labels=LABELS, multi_label=False)
+            alert_result = self._pipeline(text, candidate_labels=[desc for _, desc in ALERTNESS_LEVELS], multi_label=False)
+        alertness = _ALERTNESS_BY_DESC.get(alert_result["labels"][0], "normal")
+        return topic_result["labels"][0], alertness, "local:" + Path(status["resolved_path"]).name
 
 
 class LocalReplyModel:

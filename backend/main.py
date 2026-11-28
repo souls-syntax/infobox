@@ -36,6 +36,11 @@ async def lifespan(_app):
                 connection.exec_driver_sql("ALTER TABLE emails ADD COLUMN body_html TEXT")
             if "body_html_checked" not in columns:
                 connection.exec_driver_sql("ALTER TABLE emails ADD COLUMN body_html_checked BOOLEAN NOT NULL DEFAULT 0")
+            if "alertness" not in columns:
+                connection.exec_driver_sql("ALTER TABLE emails ADD COLUMN alertness TEXT")
+    if "oauth_credentials" in inspect(engine).get_table_names() and "email_address" not in {column["name"] for column in inspect(engine).get_columns("oauth_credentials")}:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("ALTER TABLE oauth_credentials ADD COLUMN email_address TEXT")
     try:
         yield
     finally:
@@ -201,7 +206,7 @@ def _message(message, attachment_fetcher=None):
 
 def _email_out(row, include_html=False):
     draft = row.drafts[0] if row.drafts else None
-    output = {"id": row.id, "sender": row.sender, "sender_email": row.sender_email, "recipient": row.recipient, "subject": row.subject, "body": row.body, "received_at": row.received_at.isoformat(), "classification": row.classification, "classification_source": row.classification_source, "classification_status": row.classification_status, "draft": _draft_out(draft) if draft else None}
+    output = {"id": row.id, "sender": row.sender, "sender_email": row.sender_email, "recipient": row.recipient, "subject": row.subject, "body": row.body, "received_at": row.received_at.isoformat(), "classification": row.classification, "alertness": row.alertness, "classification_source": row.classification_source, "classification_status": row.classification_status, "draft": _draft_out(draft) if draft else None}
     if include_html:
         output["body_html"] = row.body_html
     return output
@@ -214,8 +219,26 @@ def _draft_out(row):
 @app.get("/api/status")
 def status():
     with SessionLocal() as db:
-        connected = db.scalar(select(OAuthCredential.id).limit(1)) is not None
-    return {"gmail": {"connected": connected, "configured": bool(settings.google_client_id and settings.google_client_secret)}, "classifier": classifier.status(), "reply_model": reply_model.status()}
+        credential = db.get(OAuthCredential, 1)
+        connected = credential is not None
+        email_address = credential.email_address if credential else None
+        service = None
+        if credential and not email_address:
+            try:
+                service = _gmail_service(db)
+            except Exception:
+                pass
+    if service:
+        try:
+            email_address = service.users().getProfile(userId="me").execute().get("emailAddress")
+            if email_address:
+                with SessionLocal.begin() as db:
+                    credential = db.get(OAuthCredential, 1)
+                    if credential:
+                        credential.email_address = email_address
+        except Exception:
+            pass
+    return {"gmail": {"connected": connected, "configured": bool(settings.google_client_id and settings.google_client_secret), "email_address": email_address}, "classifier": classifier.status(), "reply_model": reply_model.status()}
 
 
 @app.get("/api/auth/start")
@@ -242,14 +265,28 @@ def auth_callback(state: str, code: str):
         token_json = flow.credentials.to_json()
     except Exception as exc:
         raise HTTPException(502, _oauth_failure_detail(exc)) from None
+    email_address = None
+    try:
+        gmail = build("gmail", "v1", credentials=flow.credentials, cache_discovery=False)
+        email_address = gmail.users().getProfile(userId="me").execute().get("emailAddress")
+    except Exception:
+        pass
     with SessionLocal() as db:
         row = db.get(OAuthCredential, 1)
         if row:
             row.token_json = token_json
+            row.email_address = email_address or row.email_address
         else:
-            db.add(OAuthCredential(id=1, token_json=token_json))
+            db.add(OAuthCredential(id=1, token_json=token_json, email_address=email_address))
         db.commit()
     return RedirectResponse(f"http://127.0.0.1:{settings.frontend_port}/?connected=1")
+
+
+@app.delete("/api/gmail/disconnect")
+def disconnect_gmail():
+    with SessionLocal.begin() as db:
+        db.execute(delete(OAuthCredential))
+    return {"disconnected": True, "local_email_data_preserved": True}
 
 
 @app.get("/api/emails")
@@ -324,10 +361,11 @@ def _sync_events():
             data = _message(raw, fetch_attachment)
             yield event({"type": "progress", "processed": index - 1, "total": len(new_refs), "message": f"Classifying: {data['subject']}"})
             try:
-                data["classification"], data["classification_source"] = classifier.classify(data["subject"], data["body"])
+                data["classification"], data["alertness"], data["classification_source"] = classifier.classify(data["subject"], data["body"])
                 data["classification_status"] = "classified"
             except Exception as exc:
                 data["classification"] = None
+                data["alertness"] = None
                 data["classification_source"] = None
                 data["classification_status"] = "failed"
                 errors.append(f"Classification failed for {data['subject']}: {exc}")
@@ -353,6 +391,36 @@ def sync():
     return StreamingResponse(_sync_events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+@app.post("/api/emails/reclassify-all")
+def reclassify_all():
+    """Reclassify all locally cached emails with topic and alertness."""
+    with SessionLocal() as db:
+        rows = db.execute(select(Email.id, Email.subject, Email.body).order_by(Email.received_at.desc())).all()
+    if not rows:
+        return {"total": 0, "reclassified": 0, "failed": 0, "errors": []}
+    reclassified = 0
+    failed = 0
+    errors = []
+    for email_id, subject, body in rows:
+        try:
+            label, alertness, source = classifier.classify(subject, body)
+        except Exception as exc:
+            if reclassified == 0 and failed == 0:
+                raise HTTPException(503, str(exc)) from exc
+            failed += 1
+            errors.append(f"Classification failed for {subject}: {exc}")
+            continue
+        with SessionLocal.begin() as db:
+            row = db.get(Email, email_id)
+            if row:
+                row.classification = label
+                row.alertness = alertness
+                row.classification_source = source
+                row.classification_status = "classified"
+                reclassified += 1
+    return {"total": len(rows), "reclassified": reclassified, "failed": failed, "errors": errors}
+
+
 @app.post("/api/emails/{email_id}/reclassify")
 def reclassify(email_id: int):
     with SessionLocal() as db:
@@ -361,7 +429,7 @@ def reclassify(email_id: int):
             raise HTTPException(404, "Email not found in local data.")
         subject, body = row.subject, row.body
     try:
-        label, source = classifier.classify(subject, body)
+        label, alertness, source = classifier.classify(subject, body)
     except Exception as exc:
         raise HTTPException(503, str(exc)) from exc
     try:
@@ -369,12 +437,12 @@ def reclassify(email_id: int):
             row = db.get(Email, email_id)
             if not row:
                 raise HTTPException(404, "Email was deleted while classification was running.")
-            row.classification, row.classification_source, row.classification_status = label, source, "classified"
+            row.classification, row.alertness, row.classification_source, row.classification_status = label, alertness, source, "classified"
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(500, "Classification completed locally, but its result could not be saved to SQLite.") from exc
-    return {"classification": label, "source": source, "status": "classified"}
+    return {"classification": label, "alertness": alertness, "source": source, "status": "classified"}
 
 
 @app.post("/api/emails/{email_id}/draft/generate")

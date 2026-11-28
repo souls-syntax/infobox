@@ -24,6 +24,7 @@ class Email(Base):
     body_html_checked: Mapped[bool] = mapped_column(Boolean, default=False)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     classification: Mapped[str | None] = mapped_column(String, nullable=True)
+    alertness: Mapped[str | None] = mapped_column(String, nullable=True)
     classification_source: Mapped[str | None] = mapped_column(String, nullable=True)
     classification_status: Mapped[str] = mapped_column(String, default="pending")
     drafts: Mapped[list["Draft"]] = relationship(back_populates="email", cascade="all, delete-orphan")
@@ -45,4 +46,5 @@ class OAuthCredential(Base):
     __tablename__ = "oauth_credentials"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     token_json: Mapped[str] = mapped_column(Text)
+    email_address: Mapped[str | None] = mapped_column(String, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
